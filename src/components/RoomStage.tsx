@@ -451,47 +451,74 @@ export function RoomStage({
             }`}
           >
             {isDisplayingVideo ? (
-              <video
-                ref={videoRef}
-                autoPlay
-                playsInline
-                muted
-                onLoadedMetadata={(e) => {
-                  const vid = e.currentTarget;
-                  if (vid.videoWidth && vid.videoHeight) {
-                    setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
+              <div className="relative flex h-full w-full items-center justify-center">
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  onLoadedMetadata={(e) => {
+                    const vid = e.currentTarget;
+                    if (vid.videoWidth && vid.videoHeight) {
+                      setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
+                    }
+                    vid.play().catch(() => {});
+                  }}
+                  onCanPlay={(e) => {
+                    const vid = e.currentTarget;
+                    if (vid.videoWidth && vid.videoHeight) {
+                      setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
+                    }
+                    vid.play().catch(() => {});
+                  }}
+                  onResize={(e) => {
+                    const vid = e.currentTarget;
+                    if (vid.videoWidth && vid.videoHeight) {
+                      setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
+                    }
+                  }}
+                  style={
+                    viewMode === 'native' && nativeSize.w > 0
+                      ? {
+                          width: `${Math.round(nativeSize.w * zoom)}px`,
+                          height: `${Math.round(nativeSize.h * zoom)}px`,
+                          maxWidth: 'none',
+                          maxHeight: 'none',
+                        }
+                      : zoom > 1
+                      ? {
+                          width: `${Math.round(zoom * 100)}%`,
+                          height: 'auto',
+                          maxWidth: 'none',
+                        }
+                      : undefined
                   }
-                  vid.play().catch(() => {});
-                }}
-                onCanPlay={(e) => {
-                  e.currentTarget.play().catch(() => {});
-                }}
-                onResize={(e) => {
-                  const vid = e.currentTarget;
-                  if (vid.videoWidth && vid.videoHeight) {
-                    setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
-                  }
-                }}
-                style={
-                  viewMode === 'native' && nativeSize.w > 0
-                    ? {
-                        width: `${Math.round(nativeSize.w * zoom)}px`,
-                        height: `${Math.round(nativeSize.h * zoom)}px`,
-                        maxWidth: 'none',
-                        maxHeight: 'none',
-                      }
-                    : zoom > 1
-                    ? {
-                        width: `${Math.round(zoom * 100)}%`,
-                        height: 'auto',
-                        maxWidth: 'none',
-                      }
-                    : undefined
-                }
-                className={`block bg-black ${
-                  viewMode === 'fit' && zoom === 1 ? 'h-full w-full object-contain' : 'shrink-0'
-                }`}
-              />
+                  className={`block bg-black ${
+                    viewMode === 'fit' && zoom === 1 ? 'h-full w-full object-contain' : 'shrink-0'
+                  }`}
+                />
+                {nativeSize.w === 0 && effectiveRemotePeer && (
+                  <div className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#060709]/85 px-6 text-center">
+                    <div className="h-8 w-8 animate-spin rounded-full border-2 border-white/15 border-t-[#4F7CFF]" />
+                    <p className="text-sm font-medium text-[#E5E7EB]">
+                      Đang chờ khung hình đầu tiên từ {effectiveRemotePeer.name}...
+                    </p>
+                    <p className="max-w-xs text-xs text-[#8D93A1]">
+                      Trạng thái mạng:{' '}
+                      <span className="font-mono text-[#C9CDD6]">
+                        {peerConnectionStates[effectiveRemotePeer.id] || 'checking'}
+                      </span>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => onRetryConnection(effectiveRemotePeer.id)}
+                      className="rounded-lg border border-white/[0.14] bg-[#17191F] px-4 py-2 text-xs font-medium text-[#F4F5F7] transition-colors hover:bg-[#232732]"
+                    >
+                      Thử kết nối lại
+                    </button>
+                  </div>
+                )}
+              </div>
             ) : (
               (() => {
                 const remoteId = effectiveRemotePeer?.id || '';

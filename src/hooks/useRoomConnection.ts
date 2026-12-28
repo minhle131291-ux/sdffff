@@ -661,10 +661,10 @@ export function useRoomConnection(): UseRoomConnectionReturn {
           if (bundle.ignoreOffer) return;
 
           if (offerCollision) {
-            await Promise.all([
-              pc.setLocalDescription({ type: 'rollback' }),
-              pc.setRemoteDescription(new RTCSessionDescription(msg.payload)),
-            ]);
+            if (pc.signalingState === 'have-local-offer') {
+              await pc.setLocalDescription({ type: 'rollback' });
+            }
+            await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
           } else {
             await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
           }
