@@ -20,6 +20,7 @@ interface PeerConnectionBundle {
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
+  needsNegotiation: boolean;
   micSender: RTCRtpSender | null;
   screenVideoSender: RTCRtpSender | null;
   screenAudioSender: RTCRtpSender | null;
@@ -88,12 +89,14 @@ export interface UseRoomConnectionReturn {
   remoteMicStreams: Record<string, MediaStream>;
   remoteScreenStreams: Record<string, MediaStream>;
   remoteScreenAudioStreams: Record<string, MediaStream>;
+  peerConnectionStates: Record<string, RTCIceConnectionState>;
   speakingLevels: Record<string, number>;
   audioSettings: AudioSettings;
   peerVolumes: Record<string, number>;
   screenVolumes: Record<string, number>;
   activeWatchedPeerId: string | null;
   setActiveWatchedPeerId: (peerId: string | null) => void;
+  retryPeerConnection: (peerId: string) => void;
   setPeerVolume: (peerId: string, volume: number) => void;
   setScreenVolume: (peerId: string, volume: number) => void;
   joinRoom: (targetRoomId: string, displayName: string, startMuted?: boolean) => Promise<void>;
@@ -126,6 +129,7 @@ export function useRoomConnection(): UseRoomConnectionReturn {
   const [remoteMicStreams, setRemoteMicStreams] = useState<Record<string, MediaStream>>({});
   const [remoteScreenStreams, setRemoteScreenStreams] = useState<Record<string, MediaStream>>({});
   const [remoteScreenAudioStreams, setRemoteScreenAudioStreams] = useState<Record<string, MediaStream>>({});
+  const [peerConnectionStates, setPeerConnectionStates] = useState<Record<string, RTCIceConnectionState>>({});
   const [speakingLevels, setSpeakingLevels] = useState<Record<string, number>>({});
   const [audioSettings, setAudioSettings] = useState<AudioSettings>(loadAudioSettings);
   const [peerVolumes, setPeerVolumes] = useState<Record<string, number>>({});
@@ -371,6 +375,12 @@ export function useRoomConnection(): UseRoomConnectionReturn {
         delete next[peerId];
         return next;
       });
+      setPeerConnectionStates((prev) => {
+        if (!(peerId in prev)) return prev;
+        const next = { ...prev };
+        delete next[peerId];
+        return next;
+      });
     },
     [attachSpeakingTracker]
   );
@@ -438,6 +448,7 @@ export function useRoomConnection(): UseRoomConnectionReturn {
         makingOffer: false,
         ignoreOffer: false,
         isSettingRemoteAnswerPending: false,
+        needsNegotiation: false,
         micSender: null,
         screenVideoSender: null,
         screenAudioSender: null,
@@ -446,6 +457,42 @@ export function useRoomConnection(): UseRoomConnectionReturn {
         prevTimestamp: 0,
       };
       connectionsRef.current.set(peerId, bundle);
+
+      const sendOfferNow = async () => {
+        if (bundle.makingOffer || pc.signalingState !== 'stable') {
+          bundle.needsNegotiation = true;
+          return;
+        }
+        try {
+          bundle.makingOffer = true;
+          bundle.needsNegotiation = false;
+          const offer = await pc.createOffer();
+          const preset = getQualityPreset(qualityRef.current);
+          const tunedSdp = isSharingRef.current && offer.sdp
+            ? tuneSdpForHighQuality(offer.sdp, preset)
+            : offer.sdp;
+
+          try {
+            await pc.setLocalDescription({
+              type: 'offer',
+              sdp: tunedSdp,
+            });
+          } catch {
+            // Fall back to unmodified browser SDP if any browser rejects tuned parameters
+            await pc.setLocalDescription(offer);
+          }
+
+          sendSignal({
+            type: 'rtc:offer',
+            targetId: peerId,
+            payload: pc.localDescription?.toJSON(),
+          });
+        } catch {
+          // Retry gracefully on next signaling cycle
+        } finally {
+          bundle.makingOffer = false;
+        }
+      };
 
       pc.onicecandidate = (event) => {
         if (event.candidate) {
@@ -482,34 +529,14 @@ export function useRoomConnection(): UseRoomConnectionReturn {
         rebuildPeerMediaStreams(peerId);
       };
 
-      pc.onnegotiationneeded = async () => {
-        try {
-          if (pc.signalingState !== 'stable') return;
-          bundle.makingOffer = true;
-          const offer = await pc.createOffer();
-          const preset = getQualityPreset(qualityRef.current);
-          const tunedSdp = isSharingRef.current && offer.sdp
-            ? tuneSdpForHighQuality(offer.sdp, preset)
-            : offer.sdp;
-
-          await pc.setLocalDescription({
-            type: 'offer',
-            sdp: tunedSdp,
-          });
-          sendSignal({
-            type: 'rtc:offer',
-            targetId: peerId,
-            payload: pc.localDescription?.toJSON(),
-          });
-        } catch {
-          // Handled by perfect negotiation on next tick
-        } finally {
-          bundle.makingOffer = false;
-        }
+      pc.onnegotiationneeded = () => {
+        void sendOfferNow();
       };
 
       pc.oniceconnectionstatechange = () => {
-        if (pc.iceConnectionState === 'failed') {
+        const iceState = pc.iceConnectionState;
+        setPeerConnectionStates((prev) => ({ ...prev, [peerId]: iceState }));
+        if (iceState === 'failed') {
           try {
             pc.restartIce();
           } catch {
@@ -517,6 +544,8 @@ export function useRoomConnection(): UseRoomConnectionReturn {
           }
         }
       };
+
+      setPeerConnectionStates((prev) => ({ ...prev, [peerId]: pc.iceConnectionState }));
 
       // Attach any already-active local mic/screen tracks
       void attachLocalTracksToBundle(bundle);
@@ -651,12 +680,28 @@ export function useRoomConnection(): UseRoomConnectionReturn {
             ? tuneSdpForHighQuality(answer.sdp, preset)
             : answer.sdp;
 
-          await pc.setLocalDescription({ type: 'answer', sdp: tunedSdp });
+          try {
+            await pc.setLocalDescription({ type: 'answer', sdp: tunedSdp });
+          } catch {
+            await pc.setLocalDescription(answer);
+          }
+
           sendSignal({
             type: 'rtc:answer',
             targetId: fromId,
             payload: pc.localDescription?.toJSON(),
           });
+
+          if (bundle.needsNegotiation && pc.signalingState === 'stable') {
+            bundle.needsNegotiation = false;
+            const followUp = await pc.createOffer();
+            await pc.setLocalDescription(followUp);
+            sendSignal({
+              type: 'rtc:offer',
+              targetId: fromId,
+              payload: pc.localDescription?.toJSON(),
+            });
+          }
         } catch {
           // Ignore transient race errors during simultaneous renegotiation
         }
@@ -679,6 +724,32 @@ export function useRoomConnection(): UseRoomConnectionReturn {
           // ignore
         } finally {
           bundle.isSettingRemoteAnswerPending = false;
+        }
+
+        if (bundle.needsNegotiation && pc.signalingState === 'stable') {
+          try {
+            bundle.makingOffer = true;
+            bundle.needsNegotiation = false;
+            const offer = await pc.createOffer();
+            const preset = getQualityPreset(qualityRef.current);
+            const tunedSdp = isSharingRef.current && offer.sdp
+              ? tuneSdpForHighQuality(offer.sdp, preset)
+              : offer.sdp;
+            try {
+              await pc.setLocalDescription({ type: 'offer', sdp: tunedSdp });
+            } catch {
+              await pc.setLocalDescription(offer);
+            }
+            sendSignal({
+              type: 'rtc:offer',
+              targetId: msg.fromId,
+              payload: pc.localDescription?.toJSON(),
+            });
+          } catch {
+            // ignore
+          } finally {
+            bundle.makingOffer = false;
+          }
         }
         return;
       }
@@ -1416,6 +1487,36 @@ export function useRoomConnection(): UseRoomConnectionReturn {
     };
   }, []);
 
+  const retryPeerConnection = useCallback(
+    (peerId: string) => {
+      const bundle = connectionsRef.current.get(peerId);
+      if (!bundle) {
+        createOrGetPeerConnection(peerId);
+        return;
+      }
+      const pc = bundle.pc;
+      void (async () => {
+        try {
+          if (pc.signalingState !== 'stable') return;
+          bundle.makingOffer = true;
+          const offer = await pc.createOffer({ iceRestart: true });
+          await pc.setLocalDescription(offer);
+          sendSignal({
+            type: 'rtc:offer',
+            targetId: peerId,
+            payload: pc.localDescription?.toJSON(),
+          });
+          showNotice('Đang thử kết nối lại hình ảnh...');
+        } catch {
+          // ignore
+        } finally {
+          bundle.makingOffer = false;
+        }
+      })();
+    },
+    [createOrGetPeerConnection, sendSignal, showNotice]
+  );
+
   return {
     phase,
     errorMessage,
@@ -1434,12 +1535,14 @@ export function useRoomConnection(): UseRoomConnectionReturn {
     remoteMicStreams,
     remoteScreenStreams,
     remoteScreenAudioStreams,
+    peerConnectionStates,
     speakingLevels,
     audioSettings,
     peerVolumes,
     screenVolumes,
     activeWatchedPeerId,
     setActiveWatchedPeerId,
+    retryPeerConnection,
     setPeerVolume,
     setScreenVolume,
     joinRoom,

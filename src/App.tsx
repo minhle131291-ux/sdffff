@@ -310,10 +310,12 @@ export default function App() {
           qualityPreset={room.qualityPreset}
           localScreenStream={room.localScreenStream}
           remoteScreenStreams={room.remoteScreenStreams}
+          peerConnectionStates={room.peerConnectionStates}
           speakingLevels={room.speakingLevels}
           activeWatchedPeerId={room.activeWatchedPeerId}
           showStats={showStats}
           onSelectWatchedPeer={room.setActiveWatchedPeerId}
+          onRetryConnection={room.retryPeerConnection}
           onStartShare={() => void room.startScreenShare()}
           onStopShare={room.stopScreenShare}
           onCopyInvite={handleCopyInvite}

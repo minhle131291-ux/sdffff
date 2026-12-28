@@ -104,29 +104,38 @@ export function preferScreenCodecs(transceiver: RTCRtpTransceiver): void {
   if (typeof RTCRtpSender === 'undefined' || !RTCRtpSender.getCapabilities) return;
   if (typeof transceiver.setCodecPreferences !== 'function') return;
 
+  // Skip aggressive reordering on WebKit/iOS Safari so hardware H.264 + RTX negotiate cleanly
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const isSafariLike = /Safari/i.test(ua) && !/Chrome|Chromium|Edg/i.test(ua);
+  if (isSafariLike) return;
+
   try {
     const capabilities = RTCRtpSender.getCapabilities('video');
     if (!capabilities || !capabilities.codecs?.length) return;
 
-    const preferredOrder = ['video/vp9', 'video/av1', 'video/h264', 'video/vp8'];
-    const sorted = [...capabilities.codecs].sort((a, b) => {
-      const aMime = a.mimeType.toLowerCase();
-      const bMime = b.mimeType.toLowerCase();
-      const aIdx = preferredOrder.indexOf(aMime);
-      const bIdx = preferredOrder.indexOf(bMime);
-      const scoreA = aIdx === -1 ? 99 : aIdx;
-      const scoreB = bIdx === -1 ? 99 : bIdx;
-      if (scoreA !== scoreB) return scoreA - scoreB;
+    // Prioritize H.264 & VP9 for universal hardware decoding across PC + mobile phones
+    const isAuxCodec = (mime: string) =>
+      mime === 'video/rtx' || mime === 'video/red' || mime === 'video/ulpfec' || mime === 'video/flexfec-03';
 
-      // Prefer VP9 profile-id=0 (widely hardware accelerated) and H264 packetization-mode=1
-      const aFmt = a.sdpFmtpLine || '';
-      const bFmt = b.sdpFmtpLine || '';
-      const aBonus = aFmt.includes('profile-id=0') || aFmt.includes('packetization-mode=1') ? -1 : 0;
-      const bBonus = bFmt.includes('profile-id=0') || bFmt.includes('packetization-mode=1') ? -1 : 0;
-      return aBonus - bBonus;
-    });
+    const preferredOrder = ['video/h264', 'video/vp9', 'video/av1', 'video/vp8'];
+    const mediaCodecs = capabilities.codecs
+      .filter((c) => !isAuxCodec(c.mimeType.toLowerCase()))
+      .sort((a, b) => {
+        const aIdx = preferredOrder.indexOf(a.mimeType.toLowerCase());
+        const bIdx = preferredOrder.indexOf(b.mimeType.toLowerCase());
+        const scoreA = aIdx === -1 ? 99 : aIdx;
+        const scoreB = bIdx === -1 ? 99 : bIdx;
+        if (scoreA !== scoreB) return scoreA - scoreB;
 
-    transceiver.setCodecPreferences(sorted);
+        const aFmt = a.sdpFmtpLine || '';
+        const bFmt = b.sdpFmtpLine || '';
+        const aBonus = aFmt.includes('packetization-mode=1') || aFmt.includes('profile-id=0') ? -1 : 0;
+        const bBonus = bFmt.includes('packetization-mode=1') || bFmt.includes('profile-id=0') ? -1 : 0;
+        return aBonus - bBonus;
+      });
+
+    const auxCodecs = capabilities.codecs.filter((c) => isAuxCodec(c.mimeType.toLowerCase()));
+    transceiver.setCodecPreferences([...mediaCodecs, ...auxCodecs]);
   } catch {
     // Some browsers disallow altering codec preferences on certain transceivers
   }
@@ -160,7 +169,6 @@ export async function applyScreenSenderQuality(
       encoding.maxBitrate = preset.maxBitrateBps;
       encoding.maxFramerate = preset.maxFramerate;
       encoding.scaleResolutionDownBy = 1;
-      // Mark screen share as high priority over background traffic
       (encoding as RTCRtpEncodingParameters & { priority?: string; networkPriority?: string }).priority = 'high';
       (encoding as RTCRtpEncodingParameters & { priority?: string; networkPriority?: string }).networkPriority = 'high';
     }
@@ -170,7 +178,6 @@ export async function applyScreenSenderQuality(
 
     await sender.setParameters(params);
   } catch {
-    // Retry with minimal parameter set for stricter browsers (e.g. Safari/Firefox)
     try {
       const fallbackParams = sender.getParameters();
       if (!fallbackParams.encodings || fallbackParams.encodings.length === 0) {
@@ -186,15 +193,40 @@ export async function applyScreenSenderQuality(
 }
 
 /**
- * Tunes SDP video bandwidth limits so Chromium starts sharing at crisp bitrate immediately
- * instead of ramping slowly from ~300 kbps.
+ * Safely tunes SDP video bandwidth limits for crisp screen sharing across both PC and mobile.
+ * Only annotates actual video codec fmtp lines (never RTX/apt, RED, or ULPFEC lines).
  */
 export function tuneSdpForHighQuality(sdp: string, preset: QualityPreset): string {
   const maxKbps = Math.round(preset.maxBitrateBps / 1000);
   const startKbps = Math.min(maxKbps, preset.startBitrateKbps);
-  const minKbps = Math.min(startKbps, preset.id === 'eco' ? 600 : 1500);
+  const minKbps = Math.min(startKbps, preset.id === 'eco' ? 600 : 1200);
 
   const lines = sdp.split('\r\n');
+  const mediaPayloadTypes = new Set<string>();
+  let scanningVideo = false;
+
+  // First pass: collect only primary video codec payload types (skip rtx/red/ulpfec)
+  for (const line of lines) {
+    if (line.startsWith('m=video')) {
+      scanningVideo = true;
+      continue;
+    }
+    if (line.startsWith('m=')) {
+      scanningVideo = false;
+      continue;
+    }
+    if (scanningVideo && line.startsWith('a=rtpmap:')) {
+      const match = line.match(/^a=rtpmap:(\d+)\s+([a-zA-Z0-9_-]+)\//);
+      if (match) {
+        const pt = match[1];
+        const codecName = match[2].toLowerCase();
+        if (codecName === 'vp9' || codecName === 'vp8' || codecName === 'h264' || codecName === 'av1') {
+          mediaPayloadTypes.add(pt);
+        }
+      }
+    }
+  }
+
   const out: string[] = [];
   let inVideoSection = false;
   let wroteBandwidth = false;
@@ -215,25 +247,27 @@ export function tuneSdpForHighQuality(sdp: string, preset: QualityPreset): strin
 
     if (inVideoSection && line.startsWith('c=IN')) {
       out.push(line);
-      // Skip existing b=AS/b=TIAS lines directly following c=IN when we write fresh ones
       if (!wroteBandwidth) {
         out.push(`b=AS:${maxKbps}`);
-        out.push(`b=TIAS:${preset.maxBitrateBps}`);
         wroteBandwidth = true;
       }
       continue;
     }
 
-    if (inVideoSection && (line.startsWith('b=AS:') || line.startsWith('b=TIAS:'))) {
+    if (inVideoSection && line.startsWith('b=AS:')) {
       continue;
     }
 
     if (inVideoSection && line.startsWith('a=fmtp:')) {
-      // Avoid duplicating google bitrate hints
-      const cleaned = line
-        .replace(/;?x-google-(min|max|start)-bitrate=\d+/g, '')
-        .replace(/\s+/g, ' ');
-      line = `${cleaned};x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
+      const ptMatch = line.match(/^a=fmtp:(\d+)\s+/);
+      const pt = ptMatch ? ptMatch[1] : '';
+      const isRtxLine = line.includes('apt=');
+      if (pt && mediaPayloadTypes.has(pt) && !isRtxLine) {
+        const cleaned = line
+          .replace(/;?x-google-(min|max|start)-bitrate=\d+/g, '')
+          .replace(/\s+/g, ' ');
+        line = `${cleaned};x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
+      }
     }
 
     out.push(line);

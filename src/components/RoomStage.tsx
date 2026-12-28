@@ -33,10 +33,12 @@ interface RoomStageProps {
   qualityPreset: QualityPresetId;
   localScreenStream: MediaStream | null;
   remoteScreenStreams: Record<string, MediaStream>;
+  peerConnectionStates: Record<string, RTCIceConnectionState>;
   speakingLevels: Record<string, number>;
   activeWatchedPeerId: string | null;
   showStats: boolean;
   onSelectWatchedPeer: (peerId: string | null) => void;
+  onRetryConnection: (peerId: string) => void;
   onStartShare: () => void;
   onStopShare: () => void;
   onCopyInvite: () => Promise<boolean>;
@@ -63,10 +65,12 @@ export function RoomStage({
   qualityPreset,
   localScreenStream,
   remoteScreenStreams,
+  peerConnectionStates,
   speakingLevels,
   activeWatchedPeerId,
   showStats,
   onSelectWatchedPeer,
+  onRetryConnection,
   onStartShare,
   onStopShare,
   onCopyInvite,
@@ -111,11 +115,15 @@ export function RoomStage({
   const isShowingSelfCard = Boolean(isSharing && !effectiveRemotePeer && !previewSelf);
   const hasAnySharer = sharers.length > 0 || isSharing;
 
-  // Attach MediaStream to <video>
+  // Attach MediaStream to <video> with explicit iOS Safari inline/muted DOM flags
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
     if (activeStream) {
+      el.muted = true;
+      el.playsInline = true;
+      el.setAttribute('playsinline', '');
+      el.setAttribute('webkit-playsinline', '');
       if (el.srcObject !== activeStream) {
         el.srcObject = activeStream;
       }
@@ -453,6 +461,10 @@ export function RoomStage({
                   if (vid.videoWidth && vid.videoHeight) {
                     setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
                   }
+                  vid.play().catch(() => {});
+                }}
+                onCanPlay={(e) => {
+                  e.currentTarget.play().catch(() => {});
                 }}
                 onResize={(e) => {
                   const vid = e.currentTarget;
@@ -481,12 +493,37 @@ export function RoomStage({
                 }`}
               />
             ) : (
-              <div className="flex flex-col items-center gap-3 px-6 text-center">
-                <div className="h-8 w-8 animate-spin rounded-full border-2 border-white/15 border-t-[#4F7CFF]" />
-                <p className="text-sm text-[#9DA3AF]">
-                  Đang nhận tín hiệu màn hình sắc nét từ {effectiveRemotePeer?.name || 'bạn bè'}...
-                </p>
-              </div>
+              (() => {
+                const remoteId = effectiveRemotePeer?.id || '';
+                const iceState = remoteId ? peerConnectionStates[remoteId] : undefined;
+                const isFailed = iceState === 'failed' || iceState === 'disconnected';
+                return (
+                  <div className="flex max-w-sm flex-col items-center gap-3 px-6 text-center">
+                    {!isFailed && (
+                      <div className="h-8 w-8 animate-spin rounded-full border-2 border-white/15 border-t-[#4F7CFF]" />
+                    )}
+                    <p className="text-sm font-medium text-[#E5E7EB]">
+                      {isFailed
+                        ? `Chưa nối được hình ảnh trực tiếp từ ${effectiveRemotePeer?.name || 'bạn bè'}`
+                        : `Đang nhận tín hiệu màn hình sắc nét từ ${effectiveRemotePeer?.name || 'bạn bè'}...`}
+                    </p>
+                    {isFailed && (
+                      <p className="text-xs leading-relaxed text-[#8D93A1]">
+                        Nếu điện thoại đang dùng 4G/5G khác mạng WiFi với máy tính, một số nhà mạng có thể chặn kết nối trực tiếp. Hãy thử kết nối lại hoặc bật cùng mạng WiFi.
+                      </p>
+                    )}
+                    {remoteId && (
+                      <button
+                        type="button"
+                        onClick={() => onRetryConnection(remoteId)}
+                        className="mt-1 rounded-lg border border-white/[0.14] bg-[#17191F] px-4 py-2 text-xs font-medium text-[#F4F5F7] transition-colors hover:bg-[#232732]"
+                      >
+                        Thử kết nối lại
+                      </button>
+                    )}
+                  </div>
+                );
+              })()
             )}
           </div>
         )}
