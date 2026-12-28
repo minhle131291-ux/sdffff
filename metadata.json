@@ -1,0 +1,6 @@
+{
+  "name": "RõNét",
+  "description": "Chia sẻ màn hình PC sắc nét và gọi thoại nhóm trực tiếp qua đường link.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
