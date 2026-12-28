@@ -137,6 +137,7 @@ function buildIceServers(): RTCIceServerConfig[] {
         'stun:stun1.l.google.com:19302',
         'stun:stun2.l.google.com:19302',
         'stun:stun.cloudflare.com:3478',
+        'stun:openrelay.metered.ca:80',
       ],
     },
   ];
@@ -151,6 +152,20 @@ function buildIceServers(): RTCIceServerConfig[] {
       urls: turnUrls,
       ...(process.env.TURN_USERNAME ? { username: process.env.TURN_USERNAME } : {}),
       ...(process.env.TURN_CREDENTIAL ? { credential: process.env.TURN_CREDENTIAL } : {}),
+    });
+  } else {
+    // Public community Open Relay fallback for 4G/5G & strict NAT when no custom TURN env vars are provided
+    const publicRelayUser = 'openrelayproject';
+    servers.push({
+      urls: [
+        'turn:openrelay.metered.ca:80',
+        'turn:openrelay.metered.ca:443',
+        'turn:openrelay.metered.ca:443?transport=tcp',
+        'turns:openrelay.metered.ca:443?transport=tcp',
+        'turns:openrelay.metered.ca:443',
+      ],
+      username: publicRelayUser,
+      credential: publicRelayUser,
     });
   }
 
