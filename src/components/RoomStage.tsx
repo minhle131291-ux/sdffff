@@ -13,6 +13,8 @@ import {
   Monitor,
   MonitorUp,
   Plus,
+  RotateCcw,
+  RotateCw,
   Scan,
 } from 'lucide-react';
 import {
@@ -44,7 +46,9 @@ interface RoomStageProps {
   onCopyInvite: () => Promise<boolean>;
   getActiveStats: (peerId: string | null) => Promise<StreamStats | null>;
   isFullscreen: boolean;
+  isRotated: boolean;
   onToggleFullscreen: () => void;
+  onToggleRotate: () => void;
   stageRef: React.RefObject<HTMLDivElement | null>;
   videoRef: React.RefObject<HTMLVideoElement | null>;
 }
@@ -76,12 +80,15 @@ export function RoomStage({
   onCopyInvite,
   getActiveStats,
   isFullscreen,
+  isRotated,
   onToggleFullscreen,
+  onToggleRotate,
   stageRef,
   videoRef,
 }: RoomStageProps) {
   const [viewMode, setViewMode] = useState<'fit' | 'native'>('fit');
   const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [previewSelf, setPreviewSelf] = useState(false);
   const [copied, setCopied] = useState(false);
   const [stats, setStats] = useState<StreamStats | null>(null);
@@ -92,6 +99,8 @@ export function RoomStage({
   const [controlsVisible, setControlsVisible] = useState(true);
   const idleTimerRef = useRef<number | null>(null);
   const pinchStartRef = useRef<{ dist: number; zoom: number } | null>(null);
+  const panStartRef = useRef<{ clientX: number; clientY: number; x: number; y: number } | null>(null);
+  const didPanRef = useRef(false);
   const lastTapRef = useRef<number>(0);
 
   const sharers = peers.filter((p) => p.isSharing);
@@ -192,12 +201,19 @@ export function RoomStage({
     };
   }, [activeStream, effectiveRemotePeer, getActiveStats, isDisplayingVideo, nativeSize.w, videoRef]);
 
-  // Reset zoom when switching back to fit or changing sharer
+  // Reset zoom and pan when switching back to fit, toggling rotation, or changing sharer
   useEffect(() => {
     setViewMode('fit');
     setZoom(1);
+    setPan({ x: 0, y: 0 });
     setNativeSize({ w: 0, h: 0 });
   }, [effectiveRemotePeer?.id, watchingSelf]);
+
+  useEffect(() => {
+    if (zoom <= 1.01) {
+      setPan({ x: 0, y: 0 });
+    }
+  }, [zoom, isRotated]);
 
   // Poll real WebRTC stats only when toggled on
   useEffect(() => {
@@ -249,6 +265,16 @@ export function RoomStage({
         dist: getTouchDistance(e.touches),
         zoom,
       };
+      panStartRef.current = null;
+      didPanRef.current = true;
+    } else if (e.touches.length === 1 && isRotated && zoom > 1.05) {
+      panStartRef.current = {
+        clientX: e.touches[0].clientX,
+        clientY: e.touches[0].clientY,
+        x: pan.x,
+        y: pan.y,
+      };
+      didPanRef.current = false;
     }
   };
 
@@ -262,6 +288,20 @@ export function RoomStage({
         setControlsVisible(true);
         scheduleHideControls();
       }
+      return;
+    }
+    if (e.touches.length === 1 && isRotated && zoom > 1.05 && panStartRef.current) {
+      const dxScreen = e.touches[0].clientX - panStartRef.current.clientX;
+      const dyScreen = e.touches[0].clientY - panStartRef.current.clientY;
+      if (Math.hypot(dxScreen, dyScreen) > 5) {
+        didPanRef.current = true;
+      }
+      // Map screen drag deltas into 90-degree clockwise rotated local axes
+      const maxPanX = (window.innerHeight * (zoom - 1)) / 2;
+      const maxPanY = (window.innerWidth * (zoom - 1)) / 2;
+      const nextX = Math.max(-maxPanX, Math.min(maxPanX, panStartRef.current.x + dyScreen));
+      const nextY = Math.max(-maxPanY, Math.min(maxPanY, panStartRef.current.y - dxScreen));
+      setPan({ x: nextX, y: nextY });
     }
   };
 
@@ -269,7 +309,10 @@ export function RoomStage({
     if (e.touches.length < 2) {
       pinchStartRef.current = null;
     }
-    if (e.touches.length === 0 && e.changedTouches.length === 1) {
+    if (e.touches.length === 0) {
+      panStartRef.current = null;
+    }
+    if (e.touches.length === 0 && e.changedTouches.length === 1 && !didPanRef.current) {
       const now = Date.now();
       if (now - lastTapRef.current < 280) {
         // Double tap toggles crisp 2x zoom on phone
@@ -285,6 +328,9 @@ export function RoomStage({
           return next;
         });
       }
+    }
+    if (e.touches.length === 0) {
+      didPanRef.current = false;
     }
   };
 
@@ -503,14 +549,36 @@ export function RoomStage({
             onTouchMove={handleTouchMove}
             onTouchEnd={handleTouchEnd}
             onDoubleClick={onToggleFullscreen}
-            className={`studio-scroll flex h-full w-full ${
-              viewMode === 'native' || zoom > 1
-                ? 'items-start justify-start overflow-auto touch-pan-x touch-pan-y'
-                : 'items-center justify-center overflow-hidden touch-pinch-zoom'
-            }`}
+            className={
+              isRotated
+                ? 'fixed inset-0 z-50 overflow-hidden bg-black touch-none'
+                : `studio-scroll flex h-full w-full ${
+                    viewMode === 'native' || zoom > 1
+                      ? 'items-start justify-start overflow-auto touch-pan-x touch-pan-y'
+                      : 'items-center justify-center overflow-hidden touch-pinch-zoom'
+                  }`
+            }
           >
             {isDisplayingVideo ? (
-              <div className="relative flex h-full w-full items-center justify-center">
+              <div
+                style={
+                  isRotated
+                    ? {
+                        position: 'absolute',
+                        top: '50%',
+                        left: '50%',
+                        width: '100dvh',
+                        height: '100dvw',
+                        transform: 'translate(-50%, -50%) rotate(90deg)',
+                      }
+                    : undefined
+                }
+                className={
+                  isRotated
+                    ? 'flex items-center justify-center overflow-hidden bg-black'
+                    : 'relative flex h-full w-full items-center justify-center'
+                }
+              >
                 <video
                   key={activeStream?.id || 'empty'}
                   ref={videoRef}
@@ -551,7 +619,15 @@ export function RoomStage({
                     }
                   }}
                   style={
-                    viewMode === 'native' && nativeSize.w > 0
+                    isRotated
+                      ? {
+                          width: '100%',
+                          height: '100%',
+                          objectFit: 'contain',
+                          transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                          transformOrigin: 'center center',
+                        }
+                      : viewMode === 'native' && nativeSize.w > 0
                       ? {
                           width: `${Math.round(nativeSize.w * zoom)}px`,
                           height: `${Math.round(nativeSize.h * zoom)}px`,
@@ -567,9 +643,53 @@ export function RoomStage({
                       : undefined
                   }
                   className={`block bg-black ${
-                    viewMode === 'fit' && zoom === 1 ? 'h-full w-full object-contain' : 'shrink-0'
+                    isRotated
+                      ? ''
+                      : viewMode === 'fit' && zoom === 1
+                      ? 'h-full w-full object-contain'
+                      : 'shrink-0'
                   }`}
                 />
+                {isRotated && (
+                  <div
+                    onTouchStart={(e) => e.stopPropagation()}
+                    onTouchMove={(e) => e.stopPropagation()}
+                    onTouchEnd={(e) => e.stopPropagation()}
+                    className={`absolute top-3 right-3 flex items-center gap-1 rounded-lg border border-white/[0.14] bg-[#101217]/88 p-1 backdrop-blur-md transition-opacity duration-200 ${
+                      controlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(2))))}
+                      aria-label="Thu nhỏ"
+                      className="flex h-8 w-8 items-center justify-center rounded-md text-[#E5E7EB] hover:bg-white/[0.1]"
+                    >
+                      <Minus className="h-4 w-4" />
+                    </button>
+                    <span className="w-10 text-center font-mono text-[11px] text-[#E5E7EB] tabular-nums">
+                      {Math.round(zoom * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(2))))}
+                      aria-label="Phóng to"
+                      className="flex h-8 w-8 items-center justify-center rounded-md text-[#E5E7EB] hover:bg-white/[0.1]"
+                    >
+                      <Plus className="h-4 w-4" />
+                    </button>
+                    <div className="mx-0.5 h-4 w-px bg-white/[0.14]" />
+                    <button
+                      type="button"
+                      onClick={onToggleRotate}
+                      title="Thoát chế độ xoay ngang"
+                      className="flex h-8 items-center gap-1.5 rounded-md bg-[#4F7CFF] px-2.5 text-xs font-semibold text-white whitespace-nowrap"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>Thoát</span>
+                    </button>
+                  </div>
+                )}
                 {nativeSize.w === 0 && effectiveRemotePeer && (
                   <div className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#060709]/85 px-6 text-center">
                     <div className="h-8 w-8 animate-spin rounded-full border-2 border-white/15 border-t-[#4F7CFF]" />
@@ -771,12 +891,27 @@ export function RoomStage({
                 <div className="mx-0.5 h-4 w-px bg-white/[0.12]" />
                 <button
                   type="button"
+                  onClick={onToggleRotate}
+                  title={isRotated ? 'Quay về dọc' : 'Xoay ngang toàn màn hình'}
+                  aria-label={isRotated ? 'Quay về dọc' : 'Xoay ngang toàn màn hình'}
+                  className={`flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                    isRotated
+                      ? 'bg-[#4F7CFF] text-white'
+                      : 'text-[#C9CDD6] hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <RotateCw className="h-3.5 w-3.5" />
+                  <span className="sm:hidden">Xoay</span>
+                </button>
+                <div className="mx-0.5 h-4 w-px bg-white/[0.12]" />
+                <button
+                  type="button"
                   onClick={onToggleFullscreen}
-                  title={isFullscreen ? 'Thoát toàn màn hình' : 'Toàn màn hình'}
-                  aria-label={isFullscreen ? 'Thoát toàn màn hình' : 'Toàn màn hình'}
+                  title={isFullscreen || isRotated ? 'Thoát toàn màn hình' : 'Toàn màn hình'}
+                  aria-label={isFullscreen || isRotated ? 'Thoát toàn màn hình' : 'Toàn màn hình'}
                   className="flex h-7 w-7 items-center justify-center rounded-md text-[#C9CDD6] transition-colors hover:bg-white/[0.08]"
                 >
-                  {isFullscreen ? (
+                  {isFullscreen || isRotated ? (
                     <Minimize2 className="h-3.5 w-3.5" />
                   ) : (
                     <Maximize2 className="h-3.5 w-3.5" />

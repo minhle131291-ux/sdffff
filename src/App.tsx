@@ -42,6 +42,7 @@ export default function App() {
   const [showStats, setShowStats] = useState(false);
   const [copiedHeader, setCopiedHeader] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isRotated, setIsRotated] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [audioUnlockCount, setAudioUnlockCount] = useState(0);
   const [localToast, setLocalToast] = useState<string | null>(null);
@@ -85,6 +86,21 @@ export default function App() {
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }, []);
+
+  // Automatically clear CSS rotation if browser natively rotates to landscape
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerWidth > window.innerHeight) {
+        setIsRotated(false);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
   }, []);
 
   // Sync iOS Safari native video fullscreen end event
@@ -131,6 +147,7 @@ export default function App() {
     setInitialRoomCode(null);
     setShowStats(false);
     setAudioBlocked(false);
+    setIsRotated(false);
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
@@ -150,16 +167,48 @@ export default function App() {
     return ok;
   }, [flashToast, room.roomId]);
 
+  const handleToggleRotate = useCallback(() => {
+    setIsRotated((v) => !v);
+  }, []);
+
   const handleToggleFullscreen = () => {
+    if (isRotated) {
+      setIsRotated(false);
+      return;
+    }
+
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
       return;
     }
 
     const stageEl = stageRef.current;
-    const videoEl = videoRef.current as (HTMLVideoElement & {
-      webkitEnterFullscreen?: () => void;
-    }) | null;
+    const isIOS =
+      typeof navigator !== 'undefined' &&
+      (/iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+
+    // On iOS (Safari & Zalo/WKWebView), native fullscreen ignores landscape auto-rotation.
+    // Use our crisp 90-degree rotated full-viewport overlay when in portrait.
+    if (isIOS) {
+      if (window.innerHeight >= window.innerWidth) {
+        setIsRotated(true);
+      } else {
+        const videoEl = videoRef.current as (HTMLVideoElement & {
+          webkitEnterFullscreen?: () => void;
+        }) | null;
+        if (videoEl && typeof videoEl.webkitEnterFullscreen === 'function') {
+          try {
+            videoEl.webkitEnterFullscreen();
+            return;
+          } catch {
+            // fall through
+          }
+        }
+        setIsRotated(true);
+      }
+      return;
+    }
 
     // Prefer native container fullscreen (desktop + Android Chrome) with auto-landscape lock
     if (stageEl && typeof stageEl.requestFullscreen === 'function') {
@@ -176,29 +225,12 @@ export default function App() {
           }
         })
         .catch(() => {
-          // Fallback to iOS native video fullscreen
-          if (videoEl && typeof videoEl.webkitEnterFullscreen === 'function') {
-            try {
-              videoEl.webkitEnterFullscreen();
-            } catch {
-              flashToast('Không thể mở toàn màn hình lúc này.');
-            }
-          }
+          setIsRotated(window.innerHeight > window.innerWidth);
         });
       return;
     }
 
-    // iOS Safari native <video> fullscreen
-    if (videoEl && typeof videoEl.webkitEnterFullscreen === 'function') {
-      try {
-        videoEl.webkitEnterFullscreen();
-        return;
-      } catch {
-        // fall through
-      }
-    }
-
-    flashToast('Hãy xoay ngang điện thoại để xem lớn hơn.');
+    setIsRotated(true);
   };
 
   const inRoom = room.phase === 'connected' || room.phase === 'reconnecting' || room.phase === 'connecting';
@@ -321,7 +353,9 @@ export default function App() {
           onCopyInvite={handleCopyInvite}
           getActiveStats={room.getActiveStats}
           isFullscreen={isFullscreen}
+          isRotated={isRotated}
           onToggleFullscreen={handleToggleFullscreen}
+          onToggleRotate={handleToggleRotate}
           stageRef={stageRef}
           videoRef={videoRef}
         />
