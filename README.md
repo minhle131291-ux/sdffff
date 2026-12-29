@@ -1,4 +1,4 @@
-# RõNét
+# Hoancong_HongHa
 
 Ứng dụng chia sẻ màn hình PC sắc nét và gọi thoại nhóm trực tiếp qua đường link — **không cần tài khoản Google, không cần đăng nhập**.
 

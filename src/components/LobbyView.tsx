@@ -95,7 +95,7 @@ export function LobbyView({
           href="/"
           className="font-display text-lg font-bold tracking-tight text-[#F4F5F7] whitespace-nowrap shrink-0"
         >
-          RõNét
+          Hoancong_HongHa
         </a>
 
         <div className="hidden items-center gap-6 text-sm text-[#9DA3AF] sm:flex">

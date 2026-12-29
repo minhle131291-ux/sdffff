@@ -247,8 +247,8 @@ export default function App() {
       {/* Clean single-row room top bar */}
       <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-[#14161B] px-4 pt-[env(safe-area-inset-top)] sm:px-5">
         <div className="flex min-w-0 items-center gap-4">
-          <span className="font-display text-base font-bold tracking-tight text-[#F4F5F7] whitespace-nowrap shrink-0">
-            RõNét
+          <span className="font-display max-w-[165px] truncate text-sm font-bold tracking-tight text-[#F4F5F7] whitespace-nowrap sm:max-w-none sm:text-base sm:shrink-0">
+            Hoancong_HongHa
           </span>
           <span aria-hidden="true" className="hidden h-4 w-px bg-white/[0.12] sm:block" />
           <div className="hidden min-w-0 items-center gap-2 text-xs text-[#9DA3AF] sm:flex">

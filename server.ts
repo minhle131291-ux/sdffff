@@ -129,7 +129,9 @@ function removeSocketFromRoom(ws: WebSocket): void {
   }
 }
 
-function buildIceServers(): RTCIceServerConfig[] {
+let cachedMeteredServers: { expiresAt: number; servers: RTCIceServerConfig[] } | null = null;
+
+async function resolveIceServers(): Promise<{ iceServers: RTCIceServerConfig[]; hasTurn: boolean }> {
   const servers: RTCIceServerConfig[] = [
     {
       urls: [
@@ -137,11 +139,42 @@ function buildIceServers(): RTCIceServerConfig[] {
         'stun:stun1.l.google.com:19302',
         'stun:stun2.l.google.com:19302',
         'stun:stun.cloudflare.com:3478',
-        'stun:openrelay.metered.ca:80',
       ],
     },
   ];
+  let hasTurn = false;
 
+  // Priority 1: Dynamic Metered.ca API URL (e.g. https://<app>.metered.live/api/v1/turn/credentials?apiKey=...)
+  const meteredUrl = (process.env.METERED_TURN_URL || '').trim();
+  if (meteredUrl) {
+    const now = Date.now();
+    if (cachedMeteredServers && cachedMeteredServers.expiresAt > now) {
+      return { iceServers: [...servers, ...cachedMeteredServers.servers], hasTurn: true };
+    }
+    try {
+      const response = await fetch(meteredUrl, { signal: AbortSignal.timeout(4000) });
+      if (response.ok) {
+        const json = (await response.json()) as unknown;
+        if (Array.isArray(json) && json.length > 0) {
+          const valid = json.filter(
+            (item): item is RTCIceServerConfig =>
+              Boolean(item && typeof item === 'object' && 'urls' in item)
+          );
+          if (valid.length > 0) {
+            cachedMeteredServers = {
+              expiresAt: now + 5 * 60 * 1000,
+              servers: valid,
+            };
+            return { iceServers: [...servers, ...valid], hasTurn: true };
+          }
+        }
+      }
+    } catch {
+      // Fall back to static TURN env vars or STUN if Metered API temporarily unreachable
+    }
+  }
+
+  // Priority 2: Static TURN_URLS / TURN_USERNAME / TURN_CREDENTIAL env vars
   const turnUrls = (process.env.TURN_URLS || '')
     .split(',')
     .map((item) => item.trim())
@@ -153,23 +186,10 @@ function buildIceServers(): RTCIceServerConfig[] {
       ...(process.env.TURN_USERNAME ? { username: process.env.TURN_USERNAME } : {}),
       ...(process.env.TURN_CREDENTIAL ? { credential: process.env.TURN_CREDENTIAL } : {}),
     });
-  } else {
-    // Public community Open Relay fallback for 4G/5G & strict NAT when no custom TURN env vars are provided
-    const publicRelayUser = 'openrelayproject';
-    servers.push({
-      urls: [
-        'turn:openrelay.metered.ca:80',
-        'turn:openrelay.metered.ca:443',
-        'turn:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:443',
-      ],
-      username: publicRelayUser,
-      credential: publicRelayUser,
-    });
+    hasTurn = true;
   }
 
-  return servers;
+  return { iceServers: servers, hasTurn };
 }
 
 type RTCIceServerConfig = {
@@ -186,8 +206,9 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  app.get('/api/ice-servers', (_req, res) => {
-    res.json({ iceServers: buildIceServers() });
+  app.get('/api/ice-servers', async (_req, res) => {
+    const data = await resolveIceServers();
+    res.json(data);
   });
 
   app.get('/api/room/:roomId', (req, res) => {
@@ -427,7 +448,7 @@ async function startServer(): Promise<void> {
   });
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`RõNét server running on http://0.0.0.0:${PORT}`);
+    console.log(`Hoancong_HongHa server running on http://0.0.0.0:${PORT}`);
   });
 }
 
