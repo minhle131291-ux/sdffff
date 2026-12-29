@@ -25,6 +25,7 @@ interface PeerConnectionBundle {
   screenVideoSender: RTCRtpSender | null;
   screenAudioSender: RTCRtpSender | null;
   pendingIce: RTCIceCandidateInit[];
+  isRelay: boolean;
   prevBytes: number;
   prevTimestamp: number;
 }
@@ -417,7 +418,7 @@ export function useRoomConnection(): UseRoomConnectionReturn {
         }
       }
       if (bundle.screenVideoSender) {
-        await applyScreenSenderQuality(bundle.screenVideoSender, preset);
+        await applyScreenSenderQuality(bundle.screenVideoSender, preset, bundle.isRelay);
       }
     }
 
@@ -453,6 +454,7 @@ export function useRoomConnection(): UseRoomConnectionReturn {
         screenVideoSender: null,
         screenAudioSender: null,
         pendingIce: [],
+        isRelay: false,
         prevBytes: 0,
         prevTimestamp: 0,
       };
@@ -533,10 +535,50 @@ export function useRoomConnection(): UseRoomConnectionReturn {
         void sendOfferNow();
       };
 
+      const detectRelayAndAdapt = async () => {
+        try {
+          const report = await pc.getStats();
+          let activeLocalId = '';
+          let activeRemoteId = '';
+          const candidateTypes = new Map<string, string>();
+          report.forEach((stat) => {
+            if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
+              if (stat.candidateType) candidateTypes.set(stat.id, stat.candidateType);
+            }
+            if (
+              stat.type === 'candidate-pair' &&
+              (stat.state === 'succeeded' || stat.selected) &&
+              stat.localCandidateId &&
+              stat.remoteCandidateId
+            ) {
+              if (!activeLocalId || stat.selected || stat.nominated) {
+                activeLocalId = stat.localCandidateId;
+                activeRemoteId = stat.remoteCandidateId;
+              }
+            }
+          });
+          const isRelay =
+            candidateTypes.get(activeLocalId) === 'relay' ||
+            candidateTypes.get(activeRemoteId) === 'relay';
+          if (bundle.isRelay !== isRelay || (isRelay && bundle.screenVideoSender)) {
+            bundle.isRelay = isRelay;
+            if (bundle.screenVideoSender) {
+              const preset = getQualityPreset(qualityRef.current);
+              await applyScreenSenderQuality(bundle.screenVideoSender, preset, isRelay);
+            }
+          }
+        } catch {
+          // ignore stats failures
+        }
+      };
+
       pc.oniceconnectionstatechange = () => {
         const iceState = pc.iceConnectionState;
         setPeerConnectionStates((prev) => ({ ...prev, [peerId]: iceState }));
-        if (iceState === 'failed') {
+        if (iceState === 'connected' || iceState === 'completed') {
+          void detectRelayAndAdapt();
+          window.setTimeout(() => void detectRelayAndAdapt(), 1500);
+        } else if (iceState === 'failed') {
           try {
             pc.restartIce();
           } catch {
@@ -1109,7 +1151,7 @@ export function useRoomConnection(): UseRoomConnectionReturn {
 
       for (const bundle of connectionsRef.current.values()) {
         if (bundle.screenVideoSender) {
-          await applyScreenSenderQuality(bundle.screenVideoSender, preset);
+          await applyScreenSenderQuality(bundle.screenVideoSender, preset, bundle.isRelay);
         }
       }
 
@@ -1322,11 +1364,18 @@ export function useRoomConnection(): UseRoomConnectionReturn {
     let ts = 0;
     let packetsLost = 0;
     let packetsReceived = 0;
+    let framesDecoded = 0;
     let codecId = '';
     let rttMs: number | null = null;
+    let activeLocalId = '';
+    let activeRemoteId = '';
+    const candidateTypes = new Map<string, string>();
     const codecs = new Map<string, string>();
 
     report.forEach((stat) => {
+      if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
+        if (stat.candidateType) candidateTypes.set(stat.id, stat.candidateType);
+      }
       if (stat.type === 'codec' && stat.mimeType) {
         codecs.set(stat.id, stat.mimeType.replace('video/', '').toUpperCase());
       }
@@ -1335,15 +1384,26 @@ export function useRoomConnection(): UseRoomConnectionReturn {
         if (stat.frameHeight) height = stat.frameHeight;
         if (stat.framesPerSecond) fps = Math.round(stat.framesPerSecond);
         if (stat.bytesReceived) bytesReceived = stat.bytesReceived;
+        if (stat.framesDecoded) framesDecoded = stat.framesDecoded;
         if (stat.timestamp) ts = stat.timestamp;
         if (stat.packetsLost !== undefined) packetsLost = stat.packetsLost;
         if (stat.packetsReceived !== undefined) packetsReceived = stat.packetsReceived;
         if (stat.codecId) codecId = stat.codecId;
       }
-      if (stat.type === 'candidate-pair' && stat.state === 'succeeded' && stat.currentRoundTripTime !== undefined) {
-        rttMs = Math.round(stat.currentRoundTripTime * 1000);
+      if (stat.type === 'candidate-pair' && (stat.state === 'succeeded' || stat.selected)) {
+        if (stat.currentRoundTripTime !== undefined) {
+          rttMs = Math.round(stat.currentRoundTripTime * 1000);
+        }
+        if (stat.localCandidateId && stat.remoteCandidateId && (!activeLocalId || stat.selected || stat.nominated)) {
+          activeLocalId = stat.localCandidateId;
+          activeRemoteId = stat.remoteCandidateId;
+        }
       }
     });
+
+    const isRelay =
+      candidateTypes.get(activeLocalId) === 'relay' ||
+      candidateTypes.get(activeRemoteId) === 'relay';
 
     const cache = activeStatsCacheRef.current;
     let bitrateMbps = 0;
@@ -1366,6 +1426,9 @@ export function useRoomConnection(): UseRoomConnectionReturn {
       rttMs,
       packetLossPct,
       direction: 'inbound',
+      bytesTransferred: bytesReceived,
+      framesCount: framesDecoded,
+      isRelay,
     };
   }, []);
 

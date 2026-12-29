@@ -118,6 +118,9 @@ export interface StreamStats {
   rttMs: number | null;
   packetLossPct: number | null;
   direction: 'inbound' | 'outbound';
+  bytesTransferred?: number;
+  framesCount?: number;
+  isRelay?: boolean;
 }
 
 export interface RoomSummary {

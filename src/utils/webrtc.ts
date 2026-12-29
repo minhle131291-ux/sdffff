@@ -117,21 +117,32 @@ export function preferScreenCodecs(transceiver: RTCRtpTransceiver): void {
     const isAuxCodec = (mime: string) =>
       mime === 'video/rtx' || mime === 'video/red' || mime === 'video/ulpfec' || mime === 'video/flexfec-03';
 
-    const preferredOrder = ['video/h264', 'video/vp9', 'video/av1', 'video/vp8'];
+    const preferredOrder = ['video/h264', 'video/vp8', 'video/vp9', 'video/av1'];
     const mediaCodecs = capabilities.codecs
       .filter((c) => !isAuxCodec(c.mimeType.toLowerCase()))
       .sort((a, b) => {
-        const aIdx = preferredOrder.indexOf(a.mimeType.toLowerCase());
-        const bIdx = preferredOrder.indexOf(b.mimeType.toLowerCase());
+        const aMime = a.mimeType.toLowerCase();
+        const bMime = b.mimeType.toLowerCase();
+        const aIdx = preferredOrder.indexOf(aMime);
+        const bIdx = preferredOrder.indexOf(bMime);
         const scoreA = aIdx === -1 ? 99 : aIdx;
         const scoreB = bIdx === -1 ? 99 : bIdx;
         if (scoreA !== scoreB) return scoreA - scoreB;
 
-        const aFmt = a.sdpFmtpLine || '';
-        const bFmt = b.sdpFmtpLine || '';
-        const aBonus = aFmt.includes('packetization-mode=1') || aFmt.includes('profile-id=0') ? -1 : 0;
-        const bBonus = bFmt.includes('packetization-mode=1') || bFmt.includes('profile-id=0') ? -1 : 0;
-        return aBonus - bBonus;
+        const fmtRank = (mime: string, fmt: string) => {
+          if (mime === 'video/h264') {
+            const lower = fmt.toLowerCase();
+            const pm1 = lower.includes('packetization-mode=1');
+            if (pm1 && lower.includes('profile-level-id=42e01f')) return 0;
+            if (pm1 && lower.includes('profile-level-id=42001f')) return 1;
+            if (pm1 && lower.includes('profile-level-id=4d')) return 2;
+            if (pm1 && lower.includes('profile-level-id=64')) return 3;
+            if (pm1) return 4;
+            return 5;
+          }
+          return fmt.includes('profile-id=0') ? 0 : 1;
+        };
+        return fmtRank(aMime, a.sdpFmtpLine || '') - fmtRank(bMime, b.sdpFmtpLine || '');
       });
 
     const auxCodecs = capabilities.codecs.filter((c) => isAuxCodec(c.mimeType.toLowerCase()));
@@ -147,7 +158,8 @@ export function preferScreenCodecs(transceiver: RTCRtpTransceiver): void {
  */
 export async function applyScreenSenderQuality(
   sender: RTCRtpSender,
-  preset: QualityPreset
+  preset: QualityPreset,
+  isRelay = false
 ): Promise<void> {
   if (!sender.track || sender.track.kind !== 'video') return;
 
@@ -159,6 +171,19 @@ export async function applyScreenSenderQuality(
     // Ignore unsupported contentHint
   }
 
+  // Over TURN relay (4G/5G), keep bitrate & resolution smooth so the first keyframe lands immediately
+  // and conserve monthly relay quota; direct WiFi/LAN keeps full preset sharpness untouched.
+  const effectiveMaxBitrate = isRelay
+    ? Math.min(preset.maxBitrateBps, 2_500_000)
+    : preset.maxBitrateBps;
+  const effectiveMaxFramerate = isRelay
+    ? Math.min(preset.maxFramerate, 30)
+    : preset.maxFramerate;
+  const effectiveScaleDown = isRelay ? 1.5 : 1;
+  const effectiveDegradation: RTCDegradationPreference = isRelay
+    ? 'balanced'
+    : preset.degradationPreference;
+
   try {
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) {
@@ -166,15 +191,15 @@ export async function applyScreenSenderQuality(
     }
 
     for (const encoding of params.encodings) {
-      encoding.maxBitrate = preset.maxBitrateBps;
-      encoding.maxFramerate = preset.maxFramerate;
-      encoding.scaleResolutionDownBy = 1;
+      encoding.maxBitrate = effectiveMaxBitrate;
+      encoding.maxFramerate = effectiveMaxFramerate;
+      encoding.scaleResolutionDownBy = effectiveScaleDown;
       (encoding as RTCRtpEncodingParameters & { priority?: string; networkPriority?: string }).priority = 'high';
       (encoding as RTCRtpEncodingParameters & { priority?: string; networkPriority?: string }).networkPriority = 'high';
     }
 
     (params as RTCRtpSendParameters & { degradationPreference?: RTCDegradationPreference }).degradationPreference =
-      preset.degradationPreference;
+      effectiveDegradation;
 
     await sender.setParameters(params);
   } catch {
@@ -183,8 +208,8 @@ export async function applyScreenSenderQuality(
       if (!fallbackParams.encodings || fallbackParams.encodings.length === 0) {
         fallbackParams.encodings = [{}];
       }
-      fallbackParams.encodings[0].maxBitrate = preset.maxBitrateBps;
-      fallbackParams.encodings[0].maxFramerate = preset.maxFramerate;
+      fallbackParams.encodings[0].maxBitrate = effectiveMaxBitrate;
+      fallbackParams.encodings[0].maxFramerate = effectiveMaxFramerate;
       await sender.setParameters(fallbackParams);
     } catch {
       // Browser manages bitrate internally
@@ -194,12 +219,12 @@ export async function applyScreenSenderQuality(
 
 /**
  * Safely tunes SDP video bandwidth limits for crisp screen sharing across both PC and mobile.
- * Only annotates actual video codec fmtp lines (never RTX/apt, RED, or ULPFEC lines).
+ * Uses a fast-start bitrate (no forced minimum) so keyframes land immediately on 4G/TURN,
+ * and ramps up to full max bitrate on fast WiFi/LAN connections.
  */
 export function tuneSdpForHighQuality(sdp: string, preset: QualityPreset): string {
   const maxKbps = Math.round(preset.maxBitrateBps / 1000);
-  const startKbps = Math.min(maxKbps, preset.startBitrateKbps);
-  const minKbps = Math.min(startKbps, preset.id === 'eco' ? 600 : 1200);
+  const startKbps = Math.min(maxKbps, preset.id === 'eco' ? 800 : 1200);
 
   const lines = sdp.split('\r\n');
   const mediaPayloadTypes = new Set<string>();
@@ -266,7 +291,7 @@ export function tuneSdpForHighQuality(sdp: string, preset: QualityPreset): strin
         const cleaned = line
           .replace(/;?x-google-(min|max|start)-bitrate=\d+/g, '')
           .replace(/\s+/g, ' ');
-        line = `${cleaned};x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
+        line = `${cleaned};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`;
       }
     }
 

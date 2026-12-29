@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: ronet-screen-share
+    name: hoancong-hongha
     runtime: node
     plan: free
     buildCommand: npm install --include=dev --legacy-peer-deps --no-audit --no-fund && npm run build

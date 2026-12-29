@@ -85,6 +85,9 @@ export function RoomStage({
   const [previewSelf, setPreviewSelf] = useState(false);
   const [copied, setCopied] = useState(false);
   const [stats, setStats] = useState<StreamStats | null>(null);
+  const [waitingStats, setWaitingStats] = useState<StreamStats | null>(null);
+  const [needsTapPlay, setNeedsTapPlay] = useState(false);
+  const [waitingSlowly, setWaitingSlowly] = useState(false);
   const [nativeSize, setNativeSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [controlsVisible, setControlsVisible] = useState(true);
   const idleTimerRef = useRef<number | null>(null);
@@ -115,23 +118,79 @@ export function RoomStage({
   const isShowingSelfCard = Boolean(isSharing && !effectiveRemotePeer && !previewSelf);
   const hasAnySharer = sharers.length > 0 || isSharing;
 
-  // Attach MediaStream to <video> with explicit iOS Safari inline/muted DOM flags
+  // Attach MediaStream to <video> with explicit iOS Safari / WKWebView inline/muted DOM flags
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
+    setNeedsTapPlay(false);
     if (activeStream) {
+      el.defaultMuted = true;
       el.muted = true;
+      el.autoplay = true;
       el.playsInline = true;
+      el.setAttribute('muted', '');
       el.setAttribute('playsinline', '');
       el.setAttribute('webkit-playsinline', '');
       if (el.srcObject !== activeStream) {
         el.srcObject = activeStream;
       }
-      el.play().catch(() => {});
+      el.play()
+        .then(() => setNeedsTapPlay(false))
+        .catch(() => setNeedsTapPlay(true));
     } else {
       el.srcObject = null;
     }
   }, [activeStream, videoRef]);
+
+  // Poll videoWidth & real inbound bytes while waiting for the very first frame (catches iOS WKWebView stalls)
+  useEffect(() => {
+    if (!isDisplayingVideo || nativeSize.w > 0 || !effectiveRemotePeer) {
+      setWaitingStats(null);
+      setWaitingSlowly(false);
+      return;
+    }
+
+    let cancelled = false;
+    const startedAt = Date.now();
+
+    const check = async () => {
+      const vid = videoRef.current;
+      if (vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
+        setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
+        setNeedsTapPlay(false);
+        return;
+      }
+      if (vid && vid.paused && activeStream) {
+        vid.muted = true;
+        vid.play()
+          .then(() => {
+            if (!cancelled) setNeedsTapPlay(false);
+          })
+          .catch(() => {
+            if (!cancelled) setNeedsTapPlay(true);
+          });
+      }
+      if (Date.now() - startedAt > 4000 && !cancelled) {
+        setWaitingSlowly(true);
+      }
+      try {
+        const result = await getActiveStats(effectiveRemotePeer.id);
+        if (!cancelled) setWaitingStats(result);
+      } catch {
+        // ignore transient stats error
+      }
+    };
+
+    void check();
+    const timer = window.setInterval(() => {
+      void check();
+    }, 800);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeStream, effectiveRemotePeer, getActiveStats, isDisplayingVideo, nativeSize.w, videoRef]);
 
   // Reset zoom when switching back to fit or changing sharer
   useEffect(() => {
@@ -453,6 +512,7 @@ export function RoomStage({
             {isDisplayingVideo ? (
               <div className="relative flex h-full w-full items-center justify-center">
                 <video
+                  key={activeStream?.id || 'empty'}
                   ref={videoRef}
                   autoPlay
                   playsInline
@@ -462,14 +522,27 @@ export function RoomStage({
                     if (vid.videoWidth && vid.videoHeight) {
                       setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
                     }
-                    vid.play().catch(() => {});
+                    vid.play().then(() => setNeedsTapPlay(false)).catch(() => setNeedsTapPlay(true));
+                  }}
+                  onLoadedData={(e) => {
+                    const vid = e.currentTarget;
+                    if (vid.videoWidth && vid.videoHeight) {
+                      setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
+                    }
                   }}
                   onCanPlay={(e) => {
                     const vid = e.currentTarget;
                     if (vid.videoWidth && vid.videoHeight) {
                       setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
                     }
-                    vid.play().catch(() => {});
+                    vid.play().then(() => setNeedsTapPlay(false)).catch(() => setNeedsTapPlay(true));
+                  }}
+                  onPlaying={(e) => {
+                    const vid = e.currentTarget;
+                    setNeedsTapPlay(false);
+                    if (vid.videoWidth && vid.videoHeight) {
+                      setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
+                    }
                   }}
                   onResize={(e) => {
                     const vid = e.currentTarget;
@@ -504,18 +577,60 @@ export function RoomStage({
                       Đang chờ khung hình đầu tiên từ {effectiveRemotePeer.name}...
                     </p>
                     <p className="max-w-xs text-xs text-[#8D93A1]">
-                      Trạng thái mạng:{' '}
+                      Trạng thái:{' '}
                       <span className="font-mono text-[#C9CDD6]">
                         {peerConnectionStates[effectiveRemotePeer.id] || 'checking'}
                       </span>
+                      {waitingStats && (
+                        <>
+                          {' · '}
+                          <span className="font-mono text-[#C9CDD6]">
+                            {Math.round((waitingStats.bytesTransferred || 0) / 1024)} KB
+                          </span>
+                          {waitingStats.codec && waitingStats.codec !== 'AUTO' ? (
+                            <span className="font-mono text-[#C9CDD6]"> · {waitingStats.codec}</span>
+                          ) : null}
+                          {waitingStats.isRelay ? (
+                            <span className="font-mono text-[#C9CDD6]"> · TURN</span>
+                          ) : null}
+                        </>
+                      )}
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => onRetryConnection(effectiveRemotePeer.id)}
-                      className="rounded-lg border border-white/[0.14] bg-[#17191F] px-4 py-2 text-xs font-medium text-[#F4F5F7] transition-colors hover:bg-[#232732]"
-                    >
-                      Thử kết nối lại
-                    </button>
+                    {waitingSlowly && (
+                      <p className="max-w-xs text-xs leading-relaxed text-[#9DA3AF]">
+                        Nếu đang mở trong Zalo, hãy bấm dấu <strong className="text-[#F4F5F7]">•••</strong> ở góc trên → chọn <strong className="text-[#F4F5F7]">Mở bằng Safari</strong> để xem màn hình mượt hơn.
+                      </p>
+                    )}
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                      {needsTapPlay && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const vid = videoRef.current;
+                            if (!vid) return;
+                            vid.muted = true;
+                            vid.play()
+                              .then(() => {
+                                setNeedsTapPlay(false);
+                                if (vid.videoWidth && vid.videoHeight) {
+                                  setNativeSize({ w: vid.videoWidth, h: vid.videoHeight });
+                                }
+                              })
+                              .catch(() => {});
+                          }}
+                          className="rounded-lg bg-[#4F7CFF] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#648EFF]"
+                        >
+                          Chạm để phát hình
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onRetryConnection(effectiveRemotePeer.id)}
+                        className="rounded-lg border border-white/[0.14] bg-[#17191F] px-4 py-2 text-xs font-medium text-[#F4F5F7] transition-colors hover:bg-[#232732]"
+                      >
+                        Thử kết nối lại
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
